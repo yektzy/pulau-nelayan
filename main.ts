@@ -8,7 +8,7 @@
 //
 // When MAKEFUN_OUTPUT_DIR is unset the bundle lands in /output.
 
-import { copyFileSync, mkdirSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
+import { copyFileSync, mkdirSync, readdirSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
@@ -38,8 +38,6 @@ function main(): void {
   const here = fileURLToPath(new URL('.', import.meta.url));
   const outDir = process.env.MAKEFUN_OUTPUT_DIR ?? '/output';
 
-  // Start from a clean output directory so stale files never leak in.
-  rmSync(outDir, { recursive: true, force: true });
   mkdirSync(outDir, { recursive: true });
   copyTree(join(here, 'game'), join(outDir, 'game'));
   copyTree(join(here, 'screenshots'), join(outDir, 'screenshots'));
