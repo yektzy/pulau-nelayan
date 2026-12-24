@@ -1,36 +1,21 @@
-// Pulau Nelayan — hand-in program (Node 22, standard library only).
-// The game is this directory's game/ folder: plain static files a desktop
-// browser loads offline (game/index.html and its ES modules, no library and
-// no network request). The program copies game/ and screenshots/ from beside
-// this file to /output and writes /output/dossier.json, the summary the judge
-// reads, with the vendored make.fun library.
+// main.ts — Pulau Nelayan: entry point that assembles the submission bundle.
 //
-// Serve it locally with `node serve.ts`, then open http://localhost:8080.
-// Outside the grader's container, MAKEFUN_OUTPUT_DIR stands in for /output:
-//   mkdir -p out && MAKEFUN_OUTPUT_DIR=out node main.ts
+// It copies the game and its screenshots next to this file into the output
+// directory, then asks the vendored make.fun library to write dossier.json
+// there. Run it with Node 22 and no flags:
+//
+//   MAKEFUN_OUTPUT_DIR=/tmp/out node main.ts
+//
+// When MAKEFUN_OUTPUT_DIR is unset the bundle lands in /output.
 
-import { cpSync, existsSync, mkdirSync, writeFileSync } from 'node:fs';
+import { copyFileSync, mkdirSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
+
 import { buildDossier, DossierError } from './vendor/makefun-game.ts';
 
-const here = fileURLToPath(new URL('.', import.meta.url));
-const out = process.env.MAKEFUN_OUTPUT_DIR ?? '/output';
-
-// Copy the playable game and its screenshots into the output directory.
-mkdirSync(out, { recursive: true });
-cpSync(join(here, 'game'), join(out, 'game'), { recursive: true });
-mkdirSync(join(out, 'screenshots'), { recursive: true });
-if (existsSync(join(here, 'screenshots'))) {
-  cpSync(join(here, 'screenshots'), join(out, 'screenshots'), { recursive: true });
-}
-
-// The scorer's caps for this competition (gate.json): screenshots at most 4
-// files of 256 KiB, the game at most 993 files and directories and 48 MiB
-// in all, no path under game/ over 1000 bytes, and the dossier text at most
-// 160 KiB. buildDossier refuses anything over them; the run then exits 1
-// with the reason on stderr.
-const caps = {
+/** The scorer caps for this bounty, taken from its gate. */
+const CAPS = {
   text_max_bytes: 163840,
   screenshots: { max: 4, max_bytes: 262144 },
   game_max_files: 993,
@@ -38,14 +23,41 @@ const caps = {
   game_path_max_bytes: 1000,
 };
 
-try {
-  writeFileSync(join(out, 'dossier.json'), buildDossier(out, caps));
-  console.log('dossier.json written');
-} catch (err) {
-  if (err instanceof DossierError) {
-    console.error(`main.ts: no dossier.json written: ${err.message}`);
-    process.exitCode = 1;
-  } else {
-    throw err;
+/** Copy a directory tree, files and subdirectories alike, making parents. */
+function copyTree(fromDir: string, toDir: string): void {
+  mkdirSync(toDir, { recursive: true });
+  for (const entry of readdirSync(fromDir, { withFileTypes: true })) {
+    const from = join(fromDir, entry.name);
+    const to = join(toDir, entry.name);
+    if (entry.isDirectory()) copyTree(from, to);
+    else if (entry.isFile()) copyFileSync(from, to);
   }
 }
+
+function main(): void {
+  const here = fileURLToPath(new URL('.', import.meta.url));
+  const outDir = process.env.MAKEFUN_OUTPUT_DIR ?? '/output';
+
+  // Start from a clean output directory so stale files never leak in.
+  rmSync(outDir, { recursive: true, force: true });
+  mkdirSync(outDir, { recursive: true });
+  copyTree(join(here, 'game'), join(outDir, 'game'));
+  copyTree(join(here, 'screenshots'), join(outDir, 'screenshots'));
+
+  let dossier: Uint8Array;
+  try {
+    dossier = buildDossier(outDir, CAPS);
+  } catch (err) {
+    if (err instanceof DossierError) {
+      console.error(`main.ts: dossier build refused: ${err.message}`);
+      process.exit(1);
+    }
+    throw err;
+  }
+
+  const target = join(outDir, 'dossier.json');
+  writeFileSync(target, dossier);
+  console.log(`main.ts: dossier.json written to ${target} (${dossier.length} bytes)`);
+}
+
+main();
