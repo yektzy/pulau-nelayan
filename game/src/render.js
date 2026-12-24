@@ -1,795 +1,1077 @@
-// Pulau Nelayan — all drawing, organised as layers the world is painted
-// in, bottom to top: sea, terrain, cloud shadows, vegetation, sailing
-// route, structures, shells, buoys, boat, fisherman, weather, prompt.
-// The HUD, minimap, title and win screens live here too. Every picture
-// is drawn in code; the game loads no image, font or sound file.
-import { TILE, WORLD_COLS, WORLD_ROWS, T_SEA, T_SAND, T_GRASS, T_DOCK, COLORS, OBJECTIVES, FISH_TARGET, SHELL_TARGET } from './config.js';
+// render.js — every picture in Pulau Nelayan, drawn with the 2D canvas API.
+// No images, no web fonts, no sound files: tiles, houses, the lighthouse,
+// the boat and the fisherman are all shapes and strokes.
+//
+// The game hands us a `game` object each frame and a camera rectangle
+// `view` ({x, y, w, h} in world pixels). drawWorld paints only what the
+// camera can see; drawHud, drawTitle and drawWin paint screen-space UI.
+
+import {
+  TILE,
+  WORLD_COLS,
+  WORLD_ROWS,
+  T_SEA,
+  T_SAND,
+  T_GRASS,
+  T_DOCK,
+  COLORS,
+  OBJECTIVES,
+  FISH_TARGET,
+  SHELL_TARGET,
+} from './config.js';
+import { tileAt } from './world.js';
 import { rainPositions } from './weather.js';
 
-// ---------------------------------------------------------------- helpers
+const TAU = Math.PI * 2;
+const WORLD_W = WORLD_COLS * TILE;
+const WORLD_H = WORLD_ROWS * TILE;
 
-function roundRect(ctx, x, y, w, h, r) {
+/** Clamp a number into a range. */
+function clamp(v, lo, hi) {
+  return v < lo ? lo : v > hi ? hi : v;
+}
+
+/** A stable 0..1 hash of two integers, for per-tile speckles that never flicker. */
+function hash2(x, y) {
+  const s = Math.sin(x * 127.1 + y * 311.7) * 43758.5453;
+  return s - Math.floor(s);
+}
+
+/** Begin a rounded-rectangle path. */
+function rr(ctx, x, y, w, h, r) {
+  const rad = Math.min(r, w / 2, h / 2);
   ctx.beginPath();
-  ctx.moveTo(x + r, y);
-  ctx.arcTo(x + w, y, x + w, y + h, r);
-  ctx.arcTo(x + w, y + h, x, y + h, r);
-  ctx.arcTo(x, y + h, x, y, r);
-  ctx.arcTo(x, y, x + w, y, r);
+  ctx.moveTo(x + rad, y);
+  ctx.arcTo(x + w, y, x + w, y + h, rad);
+  ctx.arcTo(x + w, y + h, x, y + h, rad);
+  ctx.arcTo(x, y + h, x, y, rad);
+  ctx.arcTo(x, y, x + w, y, rad);
   ctx.closePath();
 }
 
-function drawFishIcon(ctx, x, y, s, color) {
+/** Begin a circle path. */
+function circ(ctx, x, y, r) {
+  ctx.beginPath();
+  ctx.arc(x, y, r, 0, TAU);
+}
+
+/** Fill a line of text with the given font, colour and alignment. */
+function text(ctx, str, x, y, font, color, align = 'left') {
+  ctx.font = font;
   ctx.fillStyle = color;
-  ctx.beginPath();
-  ctx.ellipse(x, y, s, s * 0.45, 0, 0, Math.PI * 2);
-  ctx.fill();
-  ctx.beginPath();
-  ctx.moveTo(x - s * 0.8, y);
-  ctx.lineTo(x - s * 1.5, y - s * 0.55);
-  ctx.lineTo(x - s * 1.5, y + s * 0.55);
-  ctx.closePath();
-  ctx.fill();
-  ctx.fillStyle = '#123';
-  ctx.beginPath();
-  ctx.arc(x + s * 0.55, y - s * 0.08, s * 0.1, 0, Math.PI * 2);
-  ctx.fill();
+  ctx.textAlign = align;
+  ctx.textBaseline = 'alphabetic';
+  ctx.fillText(str, x, y);
 }
 
-// A shell on the sand: a little spiral, pink or cream by its hue.
-function drawShell(ctx, x, y, hue, t) {
-  const glint = 0.5 + Math.sin(t * 2 + x * 0.11) * 0.5;
-  ctx.fillStyle = hue < 0.5 ? '#ffb3c8' : '#fff3d6';
-  ctx.beginPath();
-  ctx.arc(x, y, 6, 0, Math.PI * 2);
-  ctx.fill();
-  ctx.strokeStyle = hue < 0.5 ? '#d96a8b' : '#c9a86a';
-  ctx.lineWidth = 1.5;
-  ctx.beginPath();
-  ctx.arc(x, y, 4, 0.3, Math.PI * 1.4);
-  ctx.stroke();
-  ctx.beginPath();
-  ctx.arc(x, y, 2, 0.6, Math.PI * 1.2);
-  ctx.stroke();
-  ctx.fillStyle = `rgba(255,255,255,${0.35 + glint * 0.4})`;
-  ctx.beginPath();
-  ctx.arc(x - 2, y - 2, 1.6, 0, Math.PI * 2);
-  ctx.fill();
+/** Whether a world point (with a margin) is inside the camera rectangle. */
+function onScreen(view, x, y, margin) {
+  return (
+    x > view.x - margin &&
+    x < view.x + view.w + margin &&
+    y > view.y - margin &&
+    y < view.y + view.h + margin
+  );
 }
 
-function drawPalm(ctx, x, y, lean, t, windX) {
-  // Fronds bend with the wind as well as swaying with time.
-  const sway = Math.sin(t * 0.9 + x * 0.05) * 0.05 + windX * 0.012;
-  ctx.strokeStyle = '#7a5230';
-  ctx.lineWidth = 5;
-  ctx.beginPath();
-  ctx.moveTo(x, y);
-  ctx.quadraticCurveTo(x + lean * 30, y - 18, x + lean * 44, y - 34);
-  ctx.stroke();
-  const topX = x + lean * 44;
-  const topY = y - 34;
-  ctx.strokeStyle = '#3f8a37';
-  ctx.lineWidth = 4;
-  ctx.lineCap = 'round';
-  for (let i = 0; i < 6; i += 1) {
-    const a = -Math.PI / 2 + (i - 2.5) * 0.55 + sway;
-    ctx.beginPath();
-    ctx.moveTo(topX, topY);
-    ctx.quadraticCurveTo(topX + Math.cos(a) * 14, topY + Math.sin(a) * 14, topX + Math.cos(a) * 26, topY + Math.sin(a) * 26 + 6);
-    ctx.stroke();
+/** Whether the tile next to (col, row) is land, making this sea tile a shore. */
+function isShore(world, col, row) {
+  const steps = [
+    [1, 0],
+    [-1, 0],
+    [0, 1],
+    [0, -1],
+  ];
+  for (const [dc, dr] of steps) {
+    const c = col + dc;
+    const r = row + dr;
+    if (c < 0 || r < 0 || c >= WORLD_COLS || r >= WORLD_ROWS) continue;
+    if (world.tiles[r][c] !== T_SEA) return true;
   }
-  ctx.fillStyle = '#6b4a1f';
-  ctx.beginPath();
-  ctx.arc(topX - 3, topY + 2, 3, 0, Math.PI * 2);
-  ctx.arc(topX + 3, topY + 2, 3, 0, Math.PI * 2);
-  ctx.fill();
+  return false;
 }
 
-function drawHouse(ctx, h, roof) {
-  ctx.fillStyle = COLORS.wallCream;
-  ctx.fillRect(h.x - 22, h.y - 12, 44, 26);
-  ctx.strokeStyle = '#a8875a';
-  ctx.lineWidth = 2;
-  ctx.strokeRect(h.x - 22, h.y - 12, 44, 26);
-  ctx.fillStyle = roof;
-  ctx.beginPath();
-  ctx.moveTo(h.x - 26, h.y - 12);
-  ctx.lineTo(h.x, h.y - 30);
-  ctx.lineTo(h.x + 26, h.y - 12);
-  ctx.closePath();
-  ctx.fill();
-  ctx.fillStyle = '#5a3a1a';
-  ctx.fillRect(h.x - 5, h.y - 2, 10, 16);
-  ctx.fillStyle = '#ffe9a8';
-  ctx.fillRect(h.x - 17, h.y - 6, 8, 8);
-  ctx.fillRect(h.x + 9, h.y - 6, 8, 8);
-}
+// ---------------------------------------------------------------- tiles
 
-function drawLighthouse(ctx, x, y, t) {
-  ctx.fillStyle = '#8a8f96';
-  ctx.fillRect(x - 16, y + 8, 32, 8);
-  ctx.fillStyle = COLORS.white;
-  ctx.fillRect(x - 10, y - 34, 20, 42);
-  ctx.fillStyle = COLORS.roofRed;
-  ctx.fillRect(x - 10, y - 22, 20, 8);
-  ctx.fillRect(x - 10, y - 6, 20, 8);
-  ctx.fillStyle = '#2c3e50';
-  ctx.fillRect(x - 8, y - 42, 16, 9);
-  ctx.fillStyle = '#ffd94d';
-  ctx.fillRect(x - 6, y - 40, 12, 5);
-  // Rotating beam, soft and wide.
-  const a = t * 0.5;
-  const beam = ctx.createLinearGradient(x, y - 38, x + Math.cos(a) * 150, y - 38 + Math.sin(a) * 150);
-  beam.addColorStop(0, 'rgba(255, 225, 120, 0.35)');
-  beam.addColorStop(1, 'rgba(255, 225, 120, 0)');
-  ctx.fillStyle = beam;
-  ctx.beginPath();
-  ctx.moveTo(x, y - 38);
-  ctx.lineTo(x + Math.cos(a - 0.12) * 150, y - 38 + Math.sin(a - 0.12) * 150);
-  ctx.lineTo(x + Math.cos(a + 0.12) * 150, y - 38 + Math.sin(a + 0.12) * 150);
-  ctx.closePath();
-  ctx.fill();
-}
+/** Paint the ground tiles the camera can see: sea, sand, grass and dock. */
+function drawTiles(ctx, game, view) {
+  const world = game.world;
+  const t = game.elapsed || 0;
+  const c0 = Math.max(0, Math.floor(view.x / TILE));
+  const c1 = Math.min(WORLD_COLS - 1, Math.floor((view.x + view.w) / TILE));
+  const r0 = Math.max(0, Math.floor(view.y / TILE));
+  const r1 = Math.min(WORLD_ROWS - 1, Math.floor((view.y + view.h) / TILE));
 
-// The lighthouse keeper: a small figure in a blue robe who waits for the
-// shells. A bobbing shell icon marks him while the quest is open.
-function drawKeeper(ctx, x, y, t, questOpen) {
-  const bob = Math.sin(t * 2) * 1.5;
-  ctx.save();
-  ctx.translate(x, y + bob * 0.3);
-  ctx.fillStyle = '#3d6fb0';
-  ctx.beginPath();
-  ctx.moveTo(-9, 12);
-  ctx.lineTo(-6, -10);
-  ctx.lineTo(6, -10);
-  ctx.lineTo(9, 12);
-  ctx.closePath();
-  ctx.fill();
-  ctx.fillStyle = '#f2c89b';
-  ctx.beginPath();
-  ctx.arc(0, -16, 6.5, 0, Math.PI * 2);
-  ctx.fill();
-  ctx.fillStyle = '#e8c96a';
-  ctx.beginPath();
-  ctx.ellipse(0, -19, 11, 3.5, 0, 0, Math.PI * 2);
-  ctx.fill();
-  ctx.fillStyle = '#d9a441';
-  ctx.beginPath();
-  ctx.arc(0, -20, 4.5, Math.PI, 0);
-  ctx.fill();
-  ctx.restore();
-  if (questOpen) {
-    const sy = y - 34 + Math.sin(t * 3) * 2;
-    drawShell(ctx, x, sy, 0.2, t);
-  }
-}
+  for (let row = r0; row <= r1; row++) {
+    for (let col = c0; col <= c1; col++) {
+      const kind = world.tiles[row][col];
+      const x = col * TILE;
+      const y = row * TILE;
+      const h = hash2(col, row);
 
-function drawMarket(ctx, x, y) {
-  ctx.fillStyle = '#7a5230';
-  ctx.fillRect(x - 30, y - 6, 60, 20);
-  // Striped awning.
-  for (let i = 0; i < 6; i += 1) {
-    ctx.fillStyle = i % 2 === 0 ? COLORS.roofRed : COLORS.white;
-    ctx.fillRect(x - 30 + i * 10, y - 22, 10, 16);
-  }
-  ctx.fillStyle = '#5a3a1a';
-  ctx.fillRect(x - 30, y - 22, 4, 36);
-  ctx.fillRect(x + 26, y - 22, 4, 36);
-  drawFishIcon(ctx, x - 12, y + 4, 8, '#7fc4e8');
-  drawFishIcon(ctx, x + 12, y + 4, 8, '#f2a541');
-  ctx.fillStyle = '#3d2c14';
-  ctx.font = 'bold 11px sans-serif';
-  ctx.textAlign = 'center';
-  ctx.fillText('PASAR IKAN', x, y + 30);
-}
-
-function drawBoat(ctx, x, y, angle) {
-  ctx.save();
-  ctx.translate(x, y);
-  ctx.rotate(angle);
-  ctx.fillStyle = '#7a4a22';
-  ctx.beginPath();
-  ctx.moveTo(-22, -8);
-  ctx.lineTo(22, -8);
-  ctx.lineTo(14, 10);
-  ctx.lineTo(-14, 10);
-  ctx.closePath();
-  ctx.fill();
-  ctx.fillStyle = '#9c6a35';
-  ctx.fillRect(-22, -10, 44, 4);
-  ctx.strokeStyle = '#5a3a1a';
-  ctx.lineWidth = 3;
-  ctx.beginPath();
-  ctx.moveTo(0, -8);
-  ctx.lineTo(0, -38);
-  ctx.stroke();
-  ctx.fillStyle = '#f8f6ef';
-  ctx.beginPath();
-  ctx.moveTo(0, -38);
-  ctx.lineTo(0, -10);
-  ctx.lineTo(20, -10);
-  ctx.closePath();
-  ctx.fill();
-  ctx.fillStyle = COLORS.roofRed;
-  ctx.beginPath();
-  ctx.moveTo(0, -38);
-  ctx.lineTo(12, -34);
-  ctx.lineTo(0, -30);
-  ctx.closePath();
-  ctx.fill();
-  ctx.restore();
-}
-
-function drawPlayer(ctx, x, y, walking, phase, facing) {
-  const bob = walking ? Math.sin(phase) * 2 : 0;
-  ctx.save();
-  ctx.translate(x, y + bob * 0.4);
-  // Legs.
-  ctx.strokeStyle = '#2e4a6b';
-  ctx.lineWidth = 4;
-  ctx.lineCap = 'round';
-  const swing = walking ? Math.sin(phase) * 5 : 0;
-  ctx.beginPath();
-  ctx.moveTo(0, 2);
-  ctx.lineTo(-3 + swing, 12);
-  ctx.moveTo(0, 2);
-  ctx.lineTo(3 - swing, 12);
-  ctx.stroke();
-  // Body: blue shirt.
-  ctx.fillStyle = '#2e6fb0';
-  roundRect(ctx, -9, -12, 18, 16, 5);
-  ctx.fill();
-  // Arms.
-  ctx.strokeStyle = '#2e6fb0';
-  ctx.lineWidth = 4;
-  ctx.beginPath();
-  ctx.moveTo(-8, -8);
-  ctx.lineTo(-13, 0);
-  ctx.moveTo(8, -8);
-  ctx.lineTo(13, 0);
-  ctx.stroke();
-  // Head + straw hat.
-  ctx.fillStyle = '#f2c89b';
-  ctx.beginPath();
-  ctx.arc(0, -18, 7, 0, Math.PI * 2);
-  ctx.fill();
-  ctx.fillStyle = '#e8c96a';
-  ctx.beginPath();
-  ctx.ellipse(0, -21, 12, 4, 0, 0, Math.PI * 2);
-  ctx.fill();
-  ctx.fillStyle = '#d9a441';
-  ctx.beginPath();
-  ctx.arc(0, -22, 5, Math.PI, 0);
-  ctx.fill();
-  // Facing eye.
-  ctx.fillStyle = '#123';
-  ctx.beginPath();
-  ctx.arc(facing * 3, -18, 1.4, 0, Math.PI * 2);
-  ctx.fill();
-  ctx.restore();
-}
-
-// Small weather glyph for the HUD chip: sun, cloud, rain or storm.
-function drawWeatherGlyph(ctx, x, y, type) {
-  ctx.save();
-  ctx.translate(x, y);
-  if (type === 'clear') {
-    ctx.fillStyle = '#ffd94d';
-    ctx.beginPath();
-    ctx.arc(0, 0, 6, 0, Math.PI * 2);
-    ctx.fill();
-    ctx.strokeStyle = '#ffd94d';
-    ctx.lineWidth = 2;
-    for (let i = 0; i < 8; i += 1) {
-      const a = (i / 8) * Math.PI * 2;
-      ctx.beginPath();
-      ctx.moveTo(Math.cos(a) * 9, Math.sin(a) * 9);
-      ctx.lineTo(Math.cos(a) * 12, Math.sin(a) * 12);
-      ctx.stroke();
-    }
-  } else {
-    ctx.fillStyle = '#dfeef7';
-    ctx.beginPath();
-    ctx.arc(-4, 1, 5, 0, Math.PI * 2);
-    ctx.arc(3, -1, 6, 0, Math.PI * 2);
-    ctx.arc(7, 2, 4, 0, Math.PI * 2);
-    ctx.fill();
-    if (type === 'rain' || type === 'storm') {
-      ctx.strokeStyle = '#7fc4e8';
-      ctx.lineWidth = 2;
-      ctx.lineCap = 'round';
-      for (const dx of [-5, 0, 5]) {
-        ctx.beginPath();
-        ctx.moveTo(dx, 8);
-        ctx.lineTo(dx - 1, 13);
-        ctx.stroke();
-      }
-    }
-    if (type === 'storm') {
-      ctx.fillStyle = '#ffd94d';
-      ctx.beginPath();
-      ctx.moveTo(2, 7);
-      ctx.lineTo(-1, 14);
-      ctx.lineTo(2, 14);
-      ctx.lineTo(-1, 20);
-      ctx.lineTo(5, 12);
-      ctx.lineTo(2, 12);
-      ctx.closePath();
-      ctx.fill();
-    }
-  }
-  ctx.restore();
-}
-
-// ---------------------------------------------------------------- layers
-
-function visibleTiles(view) {
-  return {
-    startCol: Math.max(0, Math.floor(view.x / TILE) - 1),
-    endCol: Math.min(WORLD_COLS - 1, Math.ceil((view.x + view.w) / TILE) + 1),
-    startRow: Math.max(0, Math.floor(view.y / TILE) - 1),
-    endRow: Math.min(WORLD_ROWS - 1, Math.ceil((view.y + view.h) / TILE) + 1),
-  };
-}
-
-function drawSeaLayer(ctx, game, view) {
-  const { time } = game;
-  const seaGrad = ctx.createLinearGradient(0, 0, 0, view.h);
-  seaGrad.addColorStop(0, COLORS.sea);
-  seaGrad.addColorStop(1, COLORS.seaDeep);
-  ctx.fillStyle = seaGrad;
-  ctx.fillRect(0, 0, view.w, view.h);
-  // Gentle wave dashes, drifting with time.
-  ctx.strokeStyle = 'rgba(255,255,255,0.18)';
-  ctx.lineWidth = 2;
-  const { startCol, endCol, startRow, endRow } = visibleTiles(view);
-  for (let row = startRow; row <= endRow; row += 1) {
-    for (let col = startCol; col <= endCol; col += 1) {
-      if (game.world.tiles[row][col] !== T_SEA) continue;
-      const x = col * TILE - view.x;
-      const y = row * TILE - view.y;
-      const ph = (col * 7 + row * 13) % 10;
-      const off = ((time * 12 + ph * 9) % 40) - 20;
-      ctx.beginPath();
-      ctx.moveTo(x + 8 + off * 0.3, y + 20);
-      ctx.lineTo(x + 24 + off * 0.3, y + 20);
-      ctx.stroke();
-    }
-  }
-}
-
-function drawTerrainLayer(ctx, game, view) {
-  const { startCol, endCol, startRow, endRow } = visibleTiles(view);
-  for (let row = startRow; row <= endRow; row += 1) {
-    for (let col = startCol; col <= endCol; col += 1) {
-      const t = game.world.tiles[row][col];
-      if (t === T_SEA) continue;
-      const x = col * TILE - view.x;
-      const y = row * TILE - view.y;
-      if (t === T_SAND) {
-        ctx.fillStyle = (col * 7 + row * 11) % 5 === 0 ? '#dfc78d' : COLORS.sand;
+      if (kind === T_SEA) {
+        ctx.fillStyle = isShore(world, col, row)
+          ? COLORS.seaLight
+          : h > 0.82
+            ? COLORS.seaDeep
+            : COLORS.sea;
         ctx.fillRect(x, y, TILE, TILE);
-      } else if (t === T_GRASS) {
-        const v = (col * 7 + row * 11) % 5;
-        ctx.fillStyle = v === 0 ? '#63aa50' : v === 1 ? '#55a047' : COLORS.grass;
+        // A glinting wave crest that drifts with time, fixed per tile.
+        if (h < 0.07) {
+          const a = 0.08 + 0.09 * (0.5 + 0.5 * Math.sin(t * 1.7 + h * 60));
+          ctx.strokeStyle = `rgba(255,255,255,${a.toFixed(3)})`;
+          ctx.lineWidth = 1.5;
+          const sx = x + 6 + h * 200;
+          const sy = y + 8 + hash2(col + 9, row) * 24;
+          ctx.beginPath();
+          ctx.moveTo(sx, sy);
+          ctx.lineTo(sx + 11, sy);
+          ctx.stroke();
+        }
+      } else if (kind === T_SAND) {
+        ctx.fillStyle = COLORS.sand;
         ctx.fillRect(x, y, TILE, TILE);
-      } else if (t === T_DOCK) {
-        ctx.fillStyle = COLORS.wood;
+        // Speckles and the odd tiny shell fleck on the beach.
+        ctx.fillStyle = COLORS.sandDark;
+        for (let i = 0; i < 3; i++) {
+          const px = x + 5 + hash2(col * 3 + i, row * 7) * 30;
+          const py = y + 5 + hash2(col * 5, row * 3 + i) * 30;
+          ctx.fillRect(px, py, 2, 2);
+        }
+      } else if (kind === T_GRASS) {
+        ctx.fillStyle = (col + row) % 2 === 0 ? COLORS.grass : COLORS.grassDark;
         ctx.fillRect(x, y, TILE, TILE);
-        ctx.strokeStyle = COLORS.woodDark;
-        ctx.lineWidth = 2;
-        ctx.beginPath();
-        ctx.moveTo(x, y + TILE / 2);
-        ctx.lineTo(x + TILE, y + TILE / 2);
-        ctx.stroke();
+        // A few lighter blades of grass.
+        if (h > 0.6) {
+          ctx.strokeStyle = COLORS.grassLight;
+          ctx.lineWidth = 1.5;
+          const bx = x + 8 + h * 24;
+          const by = y + 10 + hash2(col, row + 4) * 18;
+          ctx.beginPath();
+          ctx.moveTo(bx, by);
+          ctx.lineTo(bx - 2, by - 6);
+          ctx.moveTo(bx + 3, by);
+          ctx.lineTo(bx + 5, by - 5);
+          ctx.stroke();
+        }
+      } else if (kind === T_DOCK) {
+        // Wooden planks: a warm board with a dark seam between boards.
+        ctx.fillStyle = h > 0.5 ? COLORS.wood : COLORS.woodDark;
+        ctx.fillRect(x, y, TILE, TILE);
+        ctx.fillStyle = 'rgba(0,0,0,0.28)';
+        ctx.fillRect(x, y + TILE / 2 - 1, TILE, 2);
+        ctx.fillRect(x, y + TILE - 1, TILE, 1);
+        ctx.fillStyle = 'rgba(255,255,255,0.12)';
+        ctx.fillRect(x, y, TILE, 2);
       }
     }
   }
 }
 
-// Soft moving shadows cast by the clouds overhead.
-function drawCloudShadowLayer(ctx, game, view) {
-  const weather = game.weather;
-  if (!weather || !weather.enabled) return;
-  const alpha = 0.07 + weather.sky * 0.35;
-  if (alpha <= 0.07) return;
-  ctx.fillStyle = `rgba(10, 30, 50, ${alpha.toFixed(3)})`;
-  for (const cloud of weather.clouds) {
-    const x = cloud.x - view.x;
-    const y = cloud.y - view.y;
-    if (x + cloud.rx < 0 || x - cloud.rx > view.w || y + cloud.ry < 0 || y - cloud.ry > view.h) continue;
-    ctx.beginPath();
-    ctx.ellipse(x, y, cloud.rx, cloud.ry, 0, 0, Math.PI * 2);
-    ctx.fill();
-  }
-}
+// ---------------------------------------------------------------- world features
 
-function drawVegetationLayer(ctx, game, view) {
-  for (const tuft of game.world.tufts) {
-    const x = tuft.x - view.x;
-    const y = tuft.y - view.y;
-    if (x < -10 || x > view.w + 10 || y < -10 || y > view.h + 10) continue;
-    if (tuft.flower) {
-      ctx.fillStyle = '#ff7eb6';
-      ctx.beginPath();
-      ctx.arc(x, y, 2.5, 0, Math.PI * 2);
-      ctx.fill();
-    } else {
-      ctx.strokeStyle = '#3d7a30';
-      ctx.lineWidth = 1.5;
-      ctx.beginPath();
-      ctx.moveTo(x, y);
-      ctx.lineTo(x - 2, y - 5);
-      ctx.moveTo(x, y);
-      ctx.lineTo(x + 2, y - 5);
-      ctx.stroke();
-    }
-  }
-}
-
-function drawRouteLayer(ctx, game, view) {
+/** The dotted sailing line from the dock out to the islet. */
+function drawRoute(ctx, game, view) {
+  const route = game.world.route;
+  if (!route || route.length < 2) return;
+  if (!route.some((p) => onScreen(view, p.x, p.y, 80))) return;
+  ctx.save();
   ctx.strokeStyle = 'rgba(255,255,255,0.85)';
-  ctx.lineWidth = 3;
-  ctx.setLineDash([2, 12]);
+  ctx.lineWidth = 5;
   ctx.lineCap = 'round';
+  ctx.setLineDash([1, 13]);
   ctx.beginPath();
-  game.world.route.forEach((p, i) => {
-    if (i === 0) ctx.moveTo(p.x - view.x, p.y - view.y);
-    else ctx.lineTo(p.x - view.x, p.y - view.y);
-  });
+  ctx.moveTo(route[0].x, route[0].y);
+  for (let i = 1; i < route.length; i++) ctx.lineTo(route[i].x, route[i].y);
   ctx.stroke();
   ctx.setLineDash([]);
+  // A small arrowhead at the far end, pointing along the last leg.
+  const a = route[route.length - 2];
+  const b = route[route.length - 1];
+  const ang = Math.atan2(b.y - a.y, b.x - a.x);
+  ctx.translate(b.x, b.y);
+  ctx.rotate(ang);
+  ctx.fillStyle = 'rgba(255,255,255,0.9)';
+  ctx.beginPath();
+  ctx.moveTo(10, 0);
+  ctx.lineTo(-6, -7);
+  ctx.lineTo(-6, 7);
+  ctx.closePath();
+  ctx.fill();
+  ctx.restore();
 }
 
-function drawStructuresLayer(ctx, game, view) {
-  const { world, time } = game;
-  const windX = game.weather ? game.weather.windVector().x : 0;
-  for (const rock of world.rocks) {
-    ctx.fillStyle = '#9a9a94';
-    ctx.beginPath();
-    ctx.ellipse(rock.x - view.x, rock.y - view.y, rock.s, rock.s * 0.7, 0, 0, Math.PI * 2);
-    ctx.fill();
-  }
-  for (const house of world.houses) {
-    drawHouse(ctx, { x: house.x - view.x, y: house.y - view.y }, house === world.houses[1] ? COLORS.roofBlue : COLORS.roofRed);
-  }
-  drawMarket(ctx, world.market.x - view.x, world.market.y - view.y);
-  drawLighthouse(ctx, world.lighthouse.x - view.x, world.lighthouse.y - view.y, time);
-  drawKeeper(ctx, world.keeper.x - view.x, world.keeper.y - view.y, time, game.objective >= 6 && game.objective < 8);
-  for (const palm of world.palms) drawPalm(ctx, palm.x - view.x, palm.y - view.y, palm.lean, time, windX);
-  // Fishing buoys.
-  for (const spot of world.spots) {
-    const x = spot.x - view.x;
-    const y = spot.y - view.y;
-    ctx.fillStyle = '#e8e4da';
-    ctx.beginPath();
-    ctx.arc(x, y, 9, 0, Math.PI * 2);
-    ctx.fill();
-    ctx.fillStyle = COLORS.roofRed;
-    ctx.fillRect(x - 9, y - 3, 18, 6);
-    ctx.strokeStyle = 'rgba(255,255,255,0.5)';
-    ctx.lineWidth = 2;
-    ctx.beginPath();
-    ctx.arc(x, y, 14 + Math.sin(time * 2 + x) * 2, 0, Math.PI * 2);
-    ctx.stroke();
-  }
-}
-
-function drawShellsLayer(ctx, game, view) {
-  if (game.objective < 6) return;
-  for (const shell of game.world.shells) {
-    if (shell.taken) continue;
-    drawShell(ctx, shell.x - view.x, shell.y - view.y, shell.hue, game.time);
-  }
-}
-
-function drawBoatLayer(ctx, game, view) {
-  drawBoat(ctx, game.world.boat.x - view.x, game.world.boat.y - view.y, game.world.boat.angle);
-  // Bobber while fishing.
-  if (game.fishing === 'waiting' || game.fishing === 'bite') {
-    const bx = game.bobber.x - view.x;
-    const by = game.bobber.y - view.y;
-    ctx.strokeStyle = 'rgba(255,255,255,0.7)';
+/** Round fishing buoys bobbing on the water. */
+function drawBuoys(ctx, game, view) {
+  const spots = game.world.spots;
+  if (!spots) return;
+  const t = game.elapsed || 0;
+  for (let i = 0; i < spots.length; i++) {
+    const s = spots[i];
+    if (!onScreen(view, s.x, s.y, 40)) continue;
+    const bob = Math.sin(t * 2 + i * 1.7) * 2;
+    // Ripple ring around the buoy.
+    ctx.strokeStyle = 'rgba(255,255,255,0.35)';
     ctx.lineWidth = 1.5;
     ctx.beginPath();
-    ctx.moveTo(game.player.x - view.x, game.player.y - view.y - 8);
-    ctx.lineTo(bx, by);
+    ctx.ellipse(s.x, s.y + 4, 12 + Math.sin(t + i) * 2, 5, 0, 0, TAU);
     ctx.stroke();
-    ctx.fillStyle = game.fishing === 'bite' ? '#ffd94d' : '#ff5a4d';
-    ctx.beginPath();
-    ctx.arc(bx, by + Math.sin(game.time * 6) * 1.5, 5, 0, Math.PI * 2);
+    // The buoy itself: orange ball with a white band and a tip.
+    ctx.fillStyle = '#e85d2a';
+    circ(ctx, s.x, s.y + bob, 8);
     ctx.fill();
-    if (game.fishing === 'bite') {
-      ctx.fillStyle = '#ffd94d';
-      ctx.font = 'bold 28px sans-serif';
-      ctx.textAlign = 'center';
-      ctx.fillText('!', bx, by - 18);
-    }
+    ctx.fillStyle = COLORS.white;
+    ctx.fillRect(s.x - 8, s.y + bob - 2, 16, 4);
+    ctx.fillStyle = '#e85d2a';
+    circ(ctx, s.x, s.y + bob - 8, 3);
+    ctx.fill();
   }
 }
 
-function drawPlayerLayer(ctx, game, view) {
-  drawPlayer(ctx, game.player.x - view.x, game.player.y - view.y, game.walking, game.walkPhase, game.facing);
-}
-
-// Rain streaks, wind-blown spray at the boat's stern, and the grey tint
-// a heavy sky lays over the whole island.
-function drawWeatherLayer(ctx, game, view) {
-  const weather = game.weather;
-  if (!weather) return;
-  // Wind-blown spray when sailing in a stiff breeze.
-  if (game.mode === 'boat' && weather.enabled && weather.wind > 0.45) {
-    const bx = game.world.boat.x - view.x;
-    const by = game.world.boat.y - view.y;
-    const back = game.world.boat.angle + Math.PI / 2;
-    ctx.strokeStyle = 'rgba(255,255,255,0.55)';
-    ctx.lineWidth = 2;
-    ctx.lineCap = 'round';
-    const tick = Math.floor(game.time * 8);
-    for (let i = 0; i < 7; i += 1) {
-      // Deterministic flicker: a hash of the droplet index and the tick.
-      const h = Math.sin(i * 12.9898 + tick * 78.233) * 43758.5453;
-      const f = h - Math.floor(h);
-      const d = 24 + f * 26;
-      const side = (f - 0.5) * 26;
-      const sx = bx + Math.cos(back) * d - Math.sin(back) * side;
-      const sy = by + Math.sin(back) * d + Math.cos(back) * side;
+/** Shells glinting on the sand; taken ones are gone. */
+function drawShells(ctx, game, view) {
+  const shells = game.world.shells;
+  if (!shells) return;
+  const t = game.elapsed || 0;
+  for (const s of shells) {
+    if (s.taken) continue;
+    if (!onScreen(view, s.x, s.y, 30)) continue;
+    // Pink at hue 0, cream at hue 1.
+    const pink = [247, 168, 184];
+    const cream = [255, 243, 214];
+    const mix = (a, b) => Math.round(a + (b - a) * clamp(s.hue || 0, 0, 1));
+    ctx.fillStyle = `rgb(${mix(pink[0], cream[0])},${mix(pink[1], cream[1])},${mix(pink[2], cream[2])})`;
+    ctx.beginPath();
+    ctx.arc(s.x, s.y, 6, Math.PI, 0);
+    ctx.closePath();
+    ctx.fill();
+    ctx.strokeStyle = 'rgba(120,60,70,0.5)';
+    ctx.lineWidth = 1;
+    for (let k = -1; k <= 1; k++) {
       ctx.beginPath();
-      ctx.moveTo(sx, sy);
-      ctx.lineTo(sx + Math.cos(back) * 7, sy + Math.sin(back) * 7);
+      ctx.moveTo(s.x + k * 3, s.y);
+      ctx.lineTo(s.x + k * 4.5, s.y - 5);
       ctx.stroke();
     }
+    // A glint that breathes with time.
+    const g = 0.35 + 0.35 * Math.sin(t * 3 + s.x);
+    ctx.fillStyle = `rgba(255,255,255,${g.toFixed(3)})`;
+    circ(ctx, s.x - 2, s.y - 3, 1.6);
+    ctx.fill();
   }
-  // Rain streaks, slanted by the wind.
-  if (weather.enabled && weather.rain > 0.05) {
-    const drops = rainPositions(weather, view.w, view.h);
-    ctx.strokeStyle = `rgba(200, 220, 255, ${(0.32 * weather.rain).toFixed(3)})`;
-    ctx.lineWidth = 1.5;
-    ctx.lineCap = 'round';
+}
+
+/** The fish market stall with its striped awning. */
+function drawMarket(ctx, game, view) {
+  const m = game.world.market;
+  if (!m || !onScreen(view, m.x, m.y, 60)) return;
+  // Stall shadow.
+  ctx.fillStyle = 'rgba(0,0,0,0.2)';
+  ctx.beginPath();
+  ctx.ellipse(m.x, m.y + 18, 30, 8, 0, 0, TAU);
+  ctx.fill();
+  // Counter.
+  ctx.fillStyle = COLORS.wood;
+  rr(ctx, m.x - 26, m.y + 2, 52, 14, 3);
+  ctx.fill();
+  ctx.fillStyle = COLORS.woodDark;
+  ctx.fillRect(m.x - 26, m.y + 2, 52, 3);
+  // Fish on the counter.
+  ctx.fillStyle = '#7fc4e8';
+  ctx.beginPath();
+  ctx.ellipse(m.x - 12, m.y - 2, 7, 3.5, -0.2, 0, TAU);
+  ctx.fill();
+  ctx.beginPath();
+  ctx.ellipse(m.x + 6, m.y - 2, 7, 3.5, 0.2, 0, TAU);
+  ctx.fill();
+  ctx.fillStyle = '#e8e8e8';
+  circ(ctx, m.x + 18, m.y - 2, 3);
+  ctx.fill();
+  // Awning poles.
+  ctx.strokeStyle = COLORS.woodDark;
+  ctx.lineWidth = 3;
+  ctx.beginPath();
+  ctx.moveTo(m.x - 26, m.y + 2);
+  ctx.lineTo(m.x - 26, m.y - 24);
+  ctx.moveTo(m.x + 26, m.y + 2);
+  ctx.lineTo(m.x + 26, m.y - 24);
+  ctx.stroke();
+  // Striped awning: red and cream bands.
+  for (let i = 0; i < 6; i++) {
+    ctx.fillStyle = i % 2 === 0 ? COLORS.roofRed : COLORS.white;
+    ctx.fillRect(m.x - 30 + i * 10, m.y - 30, 10, 8);
+  }
+  ctx.fillStyle = 'rgba(0,0,0,0.15)';
+  ctx.fillRect(m.x - 30, m.y - 24, 60, 2);
+}
+
+/** Four houses with pitched coloured roofs. */
+function drawHouses(ctx, game, view) {
+  const houses = game.world.houses;
+  if (!houses) return;
+  for (let i = 0; i < houses.length; i++) {
+    const h = houses[i];
+    if (!onScreen(view, h.x, h.y, 60)) continue;
+    ctx.fillStyle = 'rgba(0,0,0,0.2)';
     ctx.beginPath();
-    for (const drop of drops) {
-      const dx = Math.max(-9, Math.min(9, drop.slant * 0.3));
-      ctx.moveTo(drop.x, drop.y);
-      ctx.lineTo(drop.x + dx, drop.y + drop.len);
+    ctx.ellipse(h.x, h.y + 18, 28, 7, 0, 0, TAU);
+    ctx.fill();
+    // Walls.
+    ctx.fillStyle = COLORS.wallCream;
+    ctx.fillRect(h.x - 22, h.y - 8, 44, 26);
+    // Pitched roof, red and blue alternating.
+    ctx.fillStyle = i % 2 === 0 ? COLORS.roofRed : COLORS.roofBlue;
+    ctx.beginPath();
+    ctx.moveTo(h.x - 26, h.y - 8);
+    ctx.lineTo(h.x, h.y - 26);
+    ctx.lineTo(h.x + 26, h.y - 8);
+    ctx.closePath();
+    ctx.fill();
+    // Door and window.
+    ctx.fillStyle = '#6b4a2f';
+    ctx.fillRect(h.x - 4, h.y + 4, 8, 14);
+    ctx.fillStyle = '#9fd8ef';
+    ctx.fillRect(h.x + 10, h.y - 2, 8, 8);
+    ctx.strokeStyle = COLORS.white;
+    ctx.lineWidth = 1;
+    ctx.strokeRect(h.x + 10, h.y - 2, 8, 8);
+    // Chimney on every other house.
+    if (i % 2 === 0) {
+      ctx.fillStyle = '#a89a8c';
+      ctx.fillRect(h.x + 14, h.y - 24, 6, 10);
     }
-    ctx.stroke();
-  }
-  // Grey sky tint over everything.
-  if (weather.enabled && weather.sky > 0.01) {
-    ctx.fillStyle = `rgba(16, 32, 64, ${(weather.sky * 0.55).toFixed(3)})`;
-    ctx.fillRect(0, 0, view.w, view.h);
   }
 }
 
-function drawPromptLayer(ctx, game, view) {
-  if (!game.prompt) return;
-  ctx.font = 'bold 15px sans-serif';
-  const tw = ctx.measureText(game.prompt).width;
-  const px = game.player.x - view.x;
-  const py = game.player.y - view.y - 44;
-  ctx.fillStyle = 'rgba(10, 30, 45, 0.85)';
-  roundRect(ctx, px - tw / 2 - 10, py - 19, tw + 20, 26, 8);
+/** The tall striped lighthouse and its rotating beam of light. */
+function drawLighthouse(ctx, game, view) {
+  const l = game.world.lighthouse;
+  if (!l || !onScreen(view, l.x, l.y, 160)) return;
+  const t = game.elapsed || 0;
+  const baseY = l.y + 16;
+  // Ground shadow.
+  ctx.fillStyle = 'rgba(0,0,0,0.22)';
+  ctx.beginPath();
+  ctx.ellipse(l.x, baseY, 24, 7, 0, 0, TAU);
   ctx.fill();
-  ctx.fillStyle = '#ffe9a8';
-  ctx.textAlign = 'center';
-  ctx.fillText(game.prompt, px, py);
-}
-
-// ---------------------------------------------------------------- world
-
-export function drawWorld(ctx, game, view) {
-  drawSeaLayer(ctx, game, view);
-  drawTerrainLayer(ctx, game, view);
-  drawCloudShadowLayer(ctx, game, view);
-  drawVegetationLayer(ctx, game, view);
-  drawRouteLayer(ctx, game, view);
-  drawStructuresLayer(ctx, game, view);
-  drawShellsLayer(ctx, game, view);
-  drawBoatLayer(ctx, game, view);
-  drawPlayerLayer(ctx, game, view);
-  drawWeatherLayer(ctx, game, view);
-  drawPromptLayer(ctx, game, view);
-}
-
-// ---------------------------------------------------------------- HUD
-
-function drawWeatherChip(ctx, game, x, y, w) {
-  const weather = game.weather;
-  ctx.fillStyle = 'rgba(8, 28, 44, 0.82)';
-  roundRect(ctx, x, y, w, 30, 8);
-  ctx.fill();
-  drawWeatherGlyph(ctx, x + 18, y + 15, weather.enabled ? weather.type : 'clear');
-  ctx.fillStyle = '#dfeef7';
-  ctx.font = 'bold 13px sans-serif';
-  ctx.textAlign = 'left';
-  const label = weather.enabled ? weather.label() : 'Cerah (cuaca mati)';
-  ctx.fillText(label, x + 34, y + 18);
-  // Wind arrow: points where the wind blows, longer when it blows harder.
-  const wv = weather.windVector();
-  const mag = Math.hypot(wv.x, wv.y);
-  if (mag > 1) {
-    const ax = x + w - 16;
-    const ay = y + 15;
-    const a = Math.atan2(wv.y, wv.x);
-    const len = 6 + Math.min(10, mag * 0.35);
-    ctx.strokeStyle = '#bfe9ff';
-    ctx.lineWidth = 2;
-    ctx.lineCap = 'round';
+  // Tower: red and white bands, wider at the bottom.
+  const bands = [COLORS.roofRed, COLORS.white, COLORS.roofRed, COLORS.white];
+  const topY = l.y - 52;
+  for (let i = 0; i < bands.length; i++) {
+    const y0 = baseY - ((i + 1) * (baseY - topY)) / bands.length;
+    const y1 = baseY - (i * (baseY - topY)) / bands.length;
+    const w0 = 10 + (i * 12) / bands.length;
+    const w1 = 10 + ((i + 1) * 12) / bands.length;
+    ctx.fillStyle = bands[i];
     ctx.beginPath();
-    ctx.moveTo(ax - Math.cos(a) * len, ay - Math.sin(a) * len);
-    ctx.lineTo(ax + Math.cos(a) * len, ay + Math.sin(a) * len);
-    ctx.stroke();
-    ctx.fillStyle = '#bfe9ff';
-    ctx.beginPath();
-    ctx.moveTo(ax + Math.cos(a) * (len + 4), ay + Math.sin(a) * (len + 4));
-    ctx.lineTo(ax + Math.cos(a + 2.6) * 6, ay + Math.sin(a + 2.6) * 6);
-    ctx.lineTo(ax + Math.cos(a - 2.6) * 6, ay + Math.sin(a - 2.6) * 6);
+    ctx.moveTo(l.x - w1, y1);
+    ctx.lineTo(l.x + w1, y1);
+    ctx.lineTo(l.x + w0, y0);
+    ctx.lineTo(l.x - w0, y0);
     ctx.closePath();
     ctx.fill();
   }
-}
-
-export function drawHud(ctx, game, w, h) {
-  // Top bar.
-  ctx.fillStyle = 'rgba(8, 28, 44, 0.82)';
-  roundRect(ctx, 12, 10, w - 220, 44, 10);
-  ctx.fill();
+  // Lamp room and cap.
+  ctx.fillStyle = '#2c3e50';
+  ctx.fillRect(l.x - 9, topY - 12, 18, 12);
   ctx.fillStyle = '#ffe9a8';
-  ctx.font = 'bold 15px sans-serif';
-  ctx.textAlign = 'left';
-  ctx.fillText(`Tugas: ${OBJECTIVES[game.objective]}`, 26, 28);
-  const fishText = game.objective >= 3 ? `  ·  Ikan: ${game.fish}/${FISH_TARGET}` : '';
-  const shellText = game.objective >= 6 ? `  ·  Kerang: ${game.shells}/${SHELL_TARGET}` : '';
-  ctx.fillStyle = '#bfe9ff';
-  ctx.font = '14px sans-serif';
-  ctx.fillText(`Hari 1 · ${game.clock()}  ·  Skor ${game.score}${fishText}${shellText}`, 26, 46);
-
-  drawMinimap(ctx, game, w - 196, 10, 184, 118);
-  drawWeatherChip(ctx, game, w - 196, 146, 184);
-
-  // Weather-change announcement, fading out over its last second.
-  const weather = game.weather;
-  if (weather && weather.notice && weather.time < weather.noticeUntil) {
-    const remain = weather.noticeUntil - weather.time;
-    const alpha = Math.min(1, remain);
-    ctx.font = 'bold 16px sans-serif';
-    const tw = ctx.measureText(weather.notice).width;
-    ctx.fillStyle = `rgba(10, 30, 45, ${(0.85 * alpha).toFixed(3)})`;
-    roundRect(ctx, w / 2 - tw / 2 - 12, 64, tw + 24, 30, 9);
-    ctx.fill();
-    ctx.fillStyle = `rgba(255, 233, 168, ${alpha.toFixed(3)})`;
-    ctx.textAlign = 'center';
-    ctx.fillText(weather.notice, w / 2, 84);
-  }
-
-  // Bottom hints.
-  ctx.fillStyle = 'rgba(8, 28, 44, 0.7)';
-  roundRect(ctx, 12, h - 36, 640, 26, 8);
+  ctx.fillRect(l.x - 6, topY - 9, 12, 6);
+  ctx.fillStyle = COLORS.roofRed;
+  ctx.beginPath();
+  ctx.moveTo(l.x - 11, topY - 12);
+  ctx.lineTo(l.x, topY - 20);
+  ctx.lineTo(l.x + 11, topY - 12);
+  ctx.closePath();
   ctx.fill();
-  ctx.fillStyle = '#dfeef7';
-  ctx.font = '13px sans-serif';
-  ctx.textAlign = 'left';
-  ctx.fillText('WASD / panah: jalan & layar  ·  Klik: pergi ke sana  ·  E: naik/turun perahu & antar ikan  ·  SPACE: memancing  ·  V: cuaca  ·  M: suara', 24, h - 18);
+  // Rotating beam: a soft wedge sweeping around the lamp.
+  const lampX = l.x;
+  const lampY = topY - 6;
+  const beamAng = t * 0.9;
+  ctx.save();
+  ctx.translate(lampX, lampY);
+  ctx.rotate(beamAng);
+  const grad = ctx.createLinearGradient(0, 0, 280, 0);
+  grad.addColorStop(0, 'rgba(255,240,170,0.5)');
+  grad.addColorStop(1, 'rgba(255,240,170,0)');
+  ctx.fillStyle = grad;
+  ctx.beginPath();
+  ctx.moveTo(0, 0);
+  ctx.lineTo(280, -26);
+  ctx.lineTo(280, 26);
+  ctx.closePath();
+  ctx.fill();
+  ctx.restore();
+  // Glow around the lamp.
+  ctx.fillStyle = 'rgba(255,240,170,0.25)';
+  circ(ctx, lampX, lampY, 16);
+  ctx.fill();
 }
 
-function drawMinimap(ctx, game, x, y, mw, mh) {
-  const { world } = game;
-  ctx.fillStyle = 'rgba(8, 28, 44, 0.82)';
-  roundRect(ctx, x - 6, y - 6, mw + 12, mh + 24, 10);
-  ctx.fill();
-  const sx = mw / (WORLD_COLS * TILE);
-  const sy = mh / (WORLD_ROWS * TILE);
-  for (let row = 0; row < WORLD_ROWS; row += 1) {
-    for (let col = 0; col < WORLD_COLS; col += 1) {
-      const t = world.tiles[row][col];
-      if (t === T_SEA) continue;
-      ctx.fillStyle = t === T_GRASS ? '#5da24a' : t === T_SAND ? '#e8d29a' : '#8a6134';
-      ctx.fillRect(x + col * TILE * sx, y + row * TILE * sy, TILE * sx + 0.5, TILE * sy + 0.5);
-    }
-  }
-  // Route.
-  ctx.strokeStyle = 'rgba(255,255,255,0.9)';
-  ctx.lineWidth = 1.5;
-  ctx.setLineDash([2, 3]);
+/** The lighthouse keeper standing beside the lighthouse. */
+function drawKeeper(ctx, game, view) {
+  const k = game.world.keeper;
+  if (!k || !onScreen(view, k.x, k.y, 40)) return;
+  ctx.fillStyle = 'rgba(0,0,0,0.25)';
   ctx.beginPath();
-  world.route.forEach((p, i) => {
-    if (i === 0) ctx.moveTo(x + p.x * sx, y + p.y * sy);
-    else ctx.lineTo(x + p.x * sx, y + p.y * sy);
-  });
-  ctx.stroke();
-  ctx.setLineDash([]);
-  // Landmarks: lighthouse, market, keeper.
-  ctx.fillStyle = '#ffd94d';
-  ctx.beginPath();
-  ctx.arc(x + world.lighthouse.x * sx, y + world.lighthouse.y * sy, 3, 0, Math.PI * 2);
+  ctx.ellipse(k.x, k.y + 10, 9, 3.5, 0, 0, TAU);
   ctx.fill();
-  ctx.fillStyle = '#ff5a4d';
-  ctx.fillRect(x + world.market.x * sx - 3, y + world.market.y * sy - 3, 6, 6);
-  ctx.fillStyle = '#7fc4e8';
-  ctx.beginPath();
-  ctx.arc(x + world.keeper.x * sx, y + world.keeper.y * sy, 2.5, 0, Math.PI * 2);
+  // Legs and coat.
+  ctx.fillStyle = '#3a2e22';
+  ctx.fillRect(k.x - 5, k.y + 2, 4, 8);
+  ctx.fillRect(k.x + 1, k.y + 2, 4, 8);
+  ctx.fillStyle = '#2f6f5e';
+  rr(ctx, k.x - 7, k.y - 8, 14, 11, 4);
   ctx.fill();
-  // Shells, once the quest has opened.
-  if (game.objective >= 6) {
-    ctx.fillStyle = '#ffb3c8';
-    for (const shell of world.shells) {
-      if (shell.taken) continue;
+  // Head, white beard and cap.
+  ctx.fillStyle = '#f0c08f';
+  circ(ctx, k.x, k.y - 12, 5.5);
+  ctx.fill();
+  ctx.fillStyle = COLORS.white;
+  ctx.beginPath();
+  ctx.moveTo(k.x - 4, k.y - 10);
+  ctx.lineTo(k.x + 4, k.y - 10);
+  ctx.lineTo(k.x, k.y - 2);
+  ctx.closePath();
+  ctx.fill();
+  ctx.fillStyle = '#2f6f5e';
+  ctx.beginPath();
+  ctx.arc(k.x, k.y - 14, 5, Math.PI, 0);
+  ctx.fill();
+  ctx.fillRect(k.x - 6, k.y - 15, 12, 2);
+}
+
+/** Palm trees whose fronds bend with the wind. */
+function drawPalms(ctx, game, view) {
+  const palms = game.world.palms;
+  if (!palms) return;
+  const wind = game.weather && typeof game.weather.windVector === 'function'
+    ? game.weather.windVector()
+    : { x: 0, y: 0 };
+  const bend = clamp(wind.x * 0.12, -6, 6);
+  for (const p of palms) {
+    if (!onScreen(view, p.x, p.y, 60)) continue;
+    const topX = p.x + (p.lean || 0) * 26 + bend;
+    const topY = p.y - 30;
+    // Shadow.
+    ctx.fillStyle = 'rgba(0,0,0,0.18)';
+    ctx.beginPath();
+    ctx.ellipse(p.x + 4, p.y + 2, 12, 4, 0, 0, TAU);
+    ctx.fill();
+    // Trunk, leaning.
+    ctx.strokeStyle = '#8a6b46';
+    ctx.lineWidth = 4;
+    ctx.lineCap = 'round';
+    ctx.beginPath();
+    ctx.moveTo(p.x, p.y);
+    ctx.quadraticCurveTo(p.x + (p.lean || 0) * 12, p.y - 15, topX, topY);
+    ctx.stroke();
+    // Fronds: five drooping arcs, tips pushed by the wind.
+    ctx.strokeStyle = '#2f9e5f';
+    ctx.lineWidth = 3;
+    for (let i = 0; i < 5; i++) {
+      const a = (-Math.PI / 2) + (i - 2) * 0.55;
+      const tipX = topX + Math.cos(a) * 20 + bend * 1.6;
+      const tipY = topY + Math.sin(a) * 12 + 10;
+      const midX = topX + Math.cos(a) * 12 + bend;
+      const midY = topY + Math.sin(a) * 6 - 4;
       ctx.beginPath();
-      ctx.arc(x + shell.x * sx, y + shell.y * sy, 2, 0, Math.PI * 2);
+      ctx.moveTo(topX, topY);
+      ctx.quadraticCurveTo(midX, midY, tipX, tipY);
+      ctx.stroke();
+    }
+    // Coconuts.
+    ctx.fillStyle = '#6b4a2f';
+    circ(ctx, topX - 3, topY + 2, 2.5);
+    ctx.fill();
+    circ(ctx, topX + 3, topY + 2, 2.5);
+    ctx.fill();
+  }
+}
+
+/** Grey rocks of many sizes. */
+function drawRocks(ctx, game, view) {
+  const rocks = game.world.rocks;
+  if (!rocks) return;
+  for (const r of rocks) {
+    if (!onScreen(view, r.x, r.y, 30)) continue;
+    const s = r.s || 8;
+    ctx.fillStyle = '#8d99a5';
+    circ(ctx, r.x, r.y, s);
+    ctx.fill();
+    ctx.fillStyle = '#aeb8c2';
+    circ(ctx, r.x - s * 0.25, r.y - s * 0.3, s * 0.55);
+    ctx.fill();
+  }
+}
+
+/** Grass tufts, some with a little flower. */
+function drawTufts(ctx, game, view) {
+  const tufts = game.world.tufts;
+  if (!tufts) return;
+  for (const tf of tufts) {
+    if (!onScreen(view, tf.x, tf.y, 20)) continue;
+    ctx.strokeStyle = COLORS.grassDark;
+    ctx.lineWidth = 1.5;
+    ctx.beginPath();
+    ctx.moveTo(tf.x - 3, tf.y);
+    ctx.lineTo(tf.x - 4, tf.y - 6);
+    ctx.moveTo(tf.x, tf.y);
+    ctx.lineTo(tf.x, tf.y - 7);
+    ctx.moveTo(tf.x + 3, tf.y);
+    ctx.lineTo(tf.x + 4, tf.y - 6);
+    ctx.stroke();
+    if (tf.flower) {
+      ctx.fillStyle = '#f78fb3';
+      for (let k = 0; k < 5; k++) {
+        const a = (k / 5) * TAU;
+        circ(ctx, tf.x + Math.cos(a) * 2.5, tf.y - 9 + Math.sin(a) * 2.5, 1.8);
+        ctx.fill();
+      }
+      ctx.fillStyle = '#ffd32a';
+      circ(ctx, tf.x, tf.y - 9, 1.6);
       ctx.fill();
     }
   }
-  // Boat and player.
-  ctx.fillStyle = '#fff';
+}
+
+/** The little wooden boat, with a wake when it sails. */
+function drawBoat(ctx, game, view) {
+  const b = game.world.boat;
+  if (!b || !onScreen(view, b.x, b.y, 60)) return;
+  const ang = b.angle || 0;
+  const sailing = game.mode === 'boat';
+  // Wake: two fading arcs trailing behind the hull.
+  if (sailing) {
+    const bx = Math.cos(ang);
+    const by = Math.sin(ang);
+    ctx.strokeStyle = 'rgba(255,255,255,0.55)';
+    ctx.lineWidth = 2;
+    for (let i = 0; i < 2; i++) {
+      const d = 24 + i * 10;
+      ctx.beginPath();
+      ctx.arc(b.x - bx * d, b.y - by * d, 7 + i * 4, 0, TAU);
+      ctx.stroke();
+    }
+  }
+  ctx.save();
+  ctx.translate(b.x, b.y);
+  ctx.rotate(ang);
+  // Hull.
+  ctx.fillStyle = COLORS.wood;
   ctx.beginPath();
-  ctx.arc(x + world.boat.x * sx, y + world.boat.y * sy, 3, 0, Math.PI * 2);
+  ctx.ellipse(0, 0, 21, 9, 0, 0, TAU);
   ctx.fill();
-  ctx.fillStyle = '#ffe94d';
-  ctx.strokeStyle = '#123';
+  ctx.fillStyle = COLORS.woodDark;
+  ctx.beginPath();
+  ctx.ellipse(0, 0, 16, 5.5, 0, 0, TAU);
+  ctx.fill();
+  // Mast and a small triangular sail.
+  ctx.strokeStyle = COLORS.woodDark;
+  ctx.lineWidth = 2;
+  ctx.beginPath();
+  ctx.moveTo(0, 0);
+  ctx.lineTo(0, -20);
+  ctx.stroke();
+  ctx.fillStyle = COLORS.white;
+  ctx.beginPath();
+  ctx.moveTo(0, -20);
+  ctx.lineTo(0, -4);
+  ctx.lineTo(12, -4);
+  ctx.closePath();
+  ctx.fill();
+  // The fisherman sits in the boat while sailing.
+  if (sailing) {
+    ctx.fillStyle = '#2e7fa8';
+    circ(ctx, -4, 0, 5);
+    ctx.fill();
+    ctx.fillStyle = '#f0c08f';
+    circ(ctx, -4, -6, 4);
+    ctx.fill();
+    ctx.fillStyle = '#e8c96a';
+    ctx.beginPath();
+    ctx.ellipse(-4, -8, 6, 2.5, 0, 0, TAU);
+    ctx.fill();
+  }
+  ctx.restore();
+}
+
+/** The little fisherman on foot, mid-stride when walking. */
+function drawPlayer(ctx, game, view) {
+  const p = game.player;
+  if (!p || game.mode === 'boat') return;
+  if (!onScreen(view, p.x, p.y, 40)) return;
+  const swing = game.walking ? Math.sin(game.walkPhase || 0) * 3 : 0;
+  ctx.save();
+  ctx.translate(p.x, p.y);
+  // Shadow.
+  ctx.fillStyle = 'rgba(0,0,0,0.25)';
+  ctx.beginPath();
+  ctx.ellipse(0, 10, 10, 4, 0, 0, TAU);
+  ctx.fill();
+  // Legs, swinging with the walk.
+  ctx.fillStyle = '#3a2e22';
+  ctx.fillRect(-6 + swing, 2, 4, 8);
+  ctx.fillRect(2 - swing, 2, 4, 8);
+  // Shirt.
+  ctx.fillStyle = '#2e7fa8';
+  rr(ctx, -7, -8, 14, 11, 4);
+  ctx.fill();
+  // Arms.
+  ctx.fillStyle = '#e8b98a';
+  ctx.fillRect(-9, -6, 3, 7);
+  ctx.fillRect(6, -6, 3, 7);
+  // Head and straw hat.
+  ctx.fillStyle = '#f0c08f';
+  circ(ctx, 0, -13, 5.5);
+  ctx.fill();
+  ctx.fillStyle = '#e8c96a';
+  ctx.beginPath();
+  ctx.ellipse(0, -15, 8, 3.5, 0, 0, TAU);
+  ctx.fill();
+  ctx.beginPath();
+  ctx.arc(0, -16, 4, Math.PI, 0);
+  ctx.fill();
+  ctx.restore();
+}
+
+/** The fishing line and bobber, with ripples while the line is in the water. */
+function drawBobber(ctx, game, view) {
+  const bobber = game.bobber || (game.fishing && game.fishing.bobber);
+  if (!bobber || !game.player) return;
+  if (!onScreen(view, bobber.x, bobber.y, 60)) return;
+  const t = game.elapsed || 0;
+  // Ripples only when the bobber floats on water.
+  if (tileAt(game.world, bobber.x, bobber.y) === T_SEA) {
+    for (let i = 0; i < 2; i++) {
+      const ph = (t * 0.7 + i * 0.5) % 1;
+      ctx.strokeStyle = `rgba(255,255,255,${(0.5 * (1 - ph)).toFixed(3)})`;
+      ctx.lineWidth = 1.5;
+      ctx.beginPath();
+      ctx.ellipse(bobber.x, bobber.y, 5 + ph * 14, 3 + ph * 6, 0, 0, TAU);
+      ctx.stroke();
+    }
+  }
+  // Line from the fisherman's hands to the bobber.
+  ctx.strokeStyle = 'rgba(240,240,220,0.8)';
   ctx.lineWidth = 1;
   ctx.beginPath();
-  ctx.arc(x + game.player.x * sx, y + game.player.y * sy, 4, 0, Math.PI * 2);
-  ctx.fill();
+  ctx.moveTo(game.player.x, game.player.y - 6);
+  ctx.lineTo(bobber.x, bobber.y);
   ctx.stroke();
-  ctx.fillStyle = '#dfeef7';
-  ctx.font = '11px sans-serif';
-  ctx.textAlign = 'left';
-  ctx.fillText('PETA PULAU', x, y + mh + 12);
+  // The bobber: red top, white bottom.
+  ctx.fillStyle = '#e23b3b';
+  ctx.beginPath();
+  ctx.arc(bobber.x, bobber.y, 5, Math.PI, 0);
+  ctx.fill();
+  ctx.fillStyle = COLORS.white;
+  ctx.beginPath();
+  ctx.arc(bobber.x, bobber.y, 5, 0, Math.PI);
+  ctx.fill();
 }
 
-// ---------------------------------------------------------------- screens
-
-export function drawTitle(ctx, game, w, h) {
-  ctx.fillStyle = 'rgba(6, 24, 40, 0.55)';
-  ctx.fillRect(0, 0, w, h);
-  ctx.textAlign = 'center';
-  ctx.fillStyle = '#fff';
-  ctx.font = 'bold 54px sans-serif';
-  ctx.fillText('PULAU NELAYAN', w / 2, h / 2 - 84);
-  ctx.fillStyle = '#ffe9a8';
-  ctx.font = '20px sans-serif';
-  ctx.fillText('Dunia terbuka di sebuah pulau nelayan — jalan kaki, berlayar, memancing, antar hasil tangkapan.', w / 2, h / 2 - 48);
-  ctx.fillStyle = '#dfeef7';
-  ctx.font = '16px sans-serif';
-  ctx.fillText('WASD / panah untuk berjalan  ·  Klik untuk pergi ke suatu tempat  ·  E untuk naik perahu & antar ikan', w / 2, h / 2 - 8);
-  ctx.fillText('SPACE untuk memancing di dekat pelampung  ·  V untuk cuaca  ·  M untuk suara', w / 2, h / 2 + 18);
-  ctx.fillStyle = '#bfe9ff';
-  ctx.font = '15px sans-serif';
-  ctx.fillText('Cuaca berubah-ubah: angin mendorong perahu, hujan mempercepat gigitan ikan — lalu kumpulkan 5 kerang untuk penjaga mercusuar.', w / 2, h / 2 + 46);
-  const pulse = 0.65 + Math.sin(game.time * 3) * 0.35;
-  ctx.fillStyle = `rgba(255, 233, 168, ${pulse})`;
-  ctx.font = 'bold 19px sans-serif';
-  ctx.fillText('Tekan ENTER atau klik untuk mulai', w / 2, h / 2 + 80);
-  ctx.fillStyle = 'rgba(223, 238, 247, 0.8)';
-  ctx.font = '13px sans-serif';
-  ctx.fillText('Tugas: jalan ke dermaga, berlayar ke pulau kecil, tangkap 3 ikan, antar ke Pasar Ikan, lalu antar 5 kerang ke mercusuar.', w / 2, h / 2 + 110);
-}
-
-export function drawWin(ctx, game, w, h) {
-  ctx.fillStyle = 'rgba(6, 24, 40, 0.6)';
-  ctx.fillRect(0, 0, w, h);
-  ctx.textAlign = 'center';
-  if (game.winKind === 'true') {
-    ctx.fillStyle = '#ffe9a8';
-    ctx.font = 'bold 44px sans-serif';
-    ctx.fillText('NAKHODA SEJATI!', w / 2, h / 2 - 40);
-    ctx.fillStyle = '#fff';
-    ctx.font = '20px sans-serif';
-    ctx.fillText(`${FISH_TARGET} ikan sampai di Pasar Ikan dan ${SHELL_TARGET} kerang di tangan penjaga mercusuar.`, w / 2, h / 2 - 4);
-    ctx.fillStyle = '#bfe9ff';
-    ctx.font = '18px sans-serif';
-    ctx.fillText(`Waktu: ${game.clock()}   ·   Skor: ${game.score}`, w / 2, h / 2 + 28);
-  } else {
-    ctx.fillStyle = '#ffe9a8';
-    ctx.font = 'bold 44px sans-serif';
-    ctx.fillText('TANGKAPAN TERKIRIM!', w / 2, h / 2 - 40);
-    ctx.fillStyle = '#fff';
-    ctx.font = '20px sans-serif';
-    ctx.fillText(`${FISH_TARGET} ikan sampai di Pasar Ikan. Pulau Nelayan berterima kasih, nakhoda!`, w / 2, h / 2 - 4);
-    ctx.fillStyle = '#bfe9ff';
-    ctx.font = '18px sans-serif';
-    ctx.fillText(`Waktu: ${game.clock()}   ·   Skor: ${game.score}`, w / 2, h / 2 + 28);
+/** Soft dark cloud shadows drifting over the ground. */
+function drawCloudShadows(ctx, game, view) {
+  const w = game.weather;
+  if (!w || w.enabled === false || !w.clouds) return;
+  for (const c of w.clouds) {
+    if (!onScreen(view, c.x, c.y, c.rx + 40)) continue;
+    ctx.fillStyle = 'rgba(20,40,80,0.10)';
+    ctx.beginPath();
+    ctx.ellipse(c.x, c.y, c.rx, c.ry, 0, 0, TAU);
+    ctx.fill();
+    ctx.fillStyle = 'rgba(20,40,80,0.06)';
+    ctx.beginPath();
+    ctx.ellipse(c.x - c.rx * 0.4, c.y + c.ry * 0.3, c.rx * 0.6, c.ry * 0.6, 0, 0, TAU);
+    ctx.fill();
   }
-  ctx.fillStyle = '#dfeef7';
-  ctx.font = '15px sans-serif';
-  ctx.fillText('Tekan R untuk bermain lagi', w / 2, h / 2 + 62);
+}
+
+/** Rain streaks in screen space, slanted by the wind. */
+function drawRain(ctx, game, width, height) {
+  const w = game.weather;
+  if (!w || w.enabled === false || !w.rain || w.rain <= 0) return;
+  const streaks = rainPositions(w, width, height);
+  if (!streaks || streaks.length === 0) return;
+  const wind = typeof w.windVector === 'function' ? w.windVector() : { x: 0, y: 0 };
+  const slant = clamp(wind.x * 0.06, -0.6, 0.6);
+  ctx.strokeStyle = `rgba(180,200,235,${(0.25 + 0.35 * w.rain).toFixed(3)})`;
+  ctx.lineWidth = 1.5;
+  ctx.beginPath();
+  for (const s of streaks) {
+    ctx.moveTo(s.x, s.y);
+    ctx.lineTo(s.x - slant * s.len, s.y + s.len);
+  }
+  ctx.stroke();
+}
+
+/** A dark tint over everything when the sky turns grey. */
+function drawSkyTint(ctx, game, width, height) {
+  const w = game.weather;
+  if (!w || w.enabled === false || !w.sky || w.sky <= 0) return;
+  ctx.fillStyle = `rgba(8,16,48,${(w.sky * 0.38).toFixed(3)})`;
+  ctx.fillRect(0, 0, width, height);
+}
+
+// ---------------------------------------------------------------- the four screens
+
+export function drawWorld(ctx, game, view) {
+  if (!game || !game.world) return;
+  const v = view || {
+    x: game.camX || 0,
+    y: game.camY || 0,
+    w: 1280,
+    h: 480,
+  };
+  ctx.save();
+  ctx.translate(-v.x, -v.y);
+  drawTiles(ctx, game, v);
+  drawRoute(ctx, game, v);
+  drawShells(ctx, game, v);
+  drawBuoys(ctx, game, v);
+  drawMarket(ctx, game, v);
+  drawHouses(ctx, game, v);
+  drawLighthouse(ctx, game, v);
+  drawKeeper(ctx, game, v);
+  drawPalms(ctx, game, v);
+  drawRocks(ctx, game, v);
+  drawTufts(ctx, game, v);
+  drawBoat(ctx, game, v);
+  drawPlayer(ctx, game, v);
+  drawBobber(ctx, game, v);
+  drawCloudShadows(ctx, game, v);
+  ctx.restore();
+  drawRain(ctx, game, v.w, v.h);
+  drawSkyTint(ctx, game, v.w, v.h);
+}
+
+/** A small panel chip with a label and a wind-direction arrow. */
+function drawWeatherChip(ctx, game, x, y, w) {
+  const weather = game.weather;
+  if (!weather || weather.enabled === false) return;
+  const label = typeof weather.label === 'function' ? weather.label() : weather.type || '';
+  const wind = typeof weather.windVector === 'function' ? weather.windVector() : { x: 0, y: 0 };
+  ctx.fillStyle = 'rgba(8,20,40,0.6)';
+  rr(ctx, x, y, w, 30, 8);
+  ctx.fill();
+  ctx.strokeStyle = 'rgba(255,255,255,0.25)';
+  ctx.lineWidth = 1;
+  ctx.stroke();
+  text(ctx, label, x + 10, y + 20, 'bold 14px sans-serif', COLORS.white);
+  // Wind arrow: points where the wind blows.
+  const ax = x + w - 34;
+  const ay = y + 15;
+  const ang = Math.atan2(wind.y, wind.x);
+  const speed = Math.round(Math.hypot(wind.x, wind.y));
+  ctx.save();
+  ctx.translate(ax, ay);
+  ctx.rotate(ang);
+  ctx.strokeStyle = COLORS.white;
+  ctx.lineWidth = 2;
+  ctx.beginPath();
+  ctx.moveTo(-8, 0);
+  ctx.lineTo(8, 0);
+  ctx.lineTo(3, -4);
+  ctx.moveTo(8, 0);
+  ctx.lineTo(3, 4);
+  ctx.stroke();
+  ctx.restore();
+  text(ctx, `${speed}`, x + w - 20, y + 20, '12px sans-serif', 'rgba(255,255,255,0.85)');
+  if (weather.rain > 0) {
+    ctx.strokeStyle = 'rgba(160,190,255,0.9)';
+    ctx.lineWidth = 1.5;
+    ctx.beginPath();
+    ctx.moveTo(x + w - 52, y + 10);
+    ctx.lineTo(x + w - 54, y + 16);
+    ctx.moveTo(x + w - 47, y + 10);
+    ctx.lineTo(x + w - 49, y + 16);
+    ctx.stroke();
+  }
+}
+
+/** The minimap: the whole island, the sailing route, and the key places. */
+function drawMinimap(ctx, game, x, y, w, h, viewW, viewH) {
+  const world = game.world;
+  const sx = w / WORLD_W;
+  const sy = h / WORLD_H;
+  ctx.fillStyle = COLORS.seaDeep;
+  ctx.fillRect(x, y, w, h);
+  for (let row = 0; row < WORLD_ROWS; row++) {
+    for (let col = 0; col < WORLD_COLS; col++) {
+      const kind = world.tiles[row][col];
+      if (kind === T_SEA) continue;
+      ctx.fillStyle =
+        kind === T_SAND ? COLORS.sand : kind === T_GRASS ? COLORS.grass : COLORS.wood;
+      ctx.fillRect(x + col * TILE * sx, y + row * TILE * sy, TILE * sx + 0.5, TILE * sy + 0.5);
+    }
+  }
+  // Sailing route.
+  const route = world.route;
+  if (route && route.length > 1) {
+    ctx.strokeStyle = 'rgba(255,255,255,0.9)';
+    ctx.lineWidth = 1.5;
+    ctx.setLineDash([2, 3]);
+    ctx.beginPath();
+    ctx.moveTo(x + route[0].x * sx, y + route[0].y * sy);
+    for (let i = 1; i < route.length; i++) {
+      ctx.lineTo(x + route[i].x * sx, y + route[i].y * sy);
+    }
+    ctx.stroke();
+    ctx.setLineDash([]);
+  }
+  // Lighthouse and market markers.
+  if (world.lighthouse) {
+    ctx.fillStyle = '#ffd32a';
+    circ(ctx, x + world.lighthouse.x * sx, y + world.lighthouse.y * sy, 4);
+    ctx.fill();
+    ctx.strokeStyle = COLORS.white;
+    ctx.lineWidth = 1;
+    ctx.stroke();
+  }
+  if (world.market) {
+    ctx.fillStyle = COLORS.roofRed;
+    circ(ctx, x + world.market.x * sx, y + world.market.y * sy, 4);
+    ctx.fill();
+    ctx.strokeStyle = COLORS.white;
+    ctx.lineWidth = 1;
+    ctx.stroke();
+  }
+  // The player, and the camera rectangle.
+  if (game.player) {
+    ctx.fillStyle = COLORS.white;
+    circ(ctx, x + game.player.x * sx, y + game.player.y * sy, 3.5);
+    ctx.fill();
+    ctx.strokeStyle = '#222';
+    ctx.lineWidth = 1;
+    ctx.stroke();
+  }
+  if (game.camX !== undefined && game.camY !== undefined) {
+    ctx.strokeStyle = 'rgba(255,255,255,0.6)';
+    ctx.lineWidth = 1;
+    ctx.strokeRect(x + game.camX * sx, y + game.camY * sy, viewW * sx, viewH * sy);
+  }
+  // Frame.
+  ctx.strokeStyle = 'rgba(255,255,255,0.5)';
+  ctx.lineWidth = 1.5;
+  ctx.strokeRect(x, y, w, h);
+}
+
+export function drawHud(ctx, game, width, height) {
+  const objective = OBJECTIVES[clamp(game.objective || 0, 0, OBJECTIVES.length - 1)] || '';
+  const clockText = typeof game.clock === 'function' ? game.clock() : '';
+  const prompt = typeof game.prompt === 'string' ? game.prompt : '';
+
+  // Top-left task panel.
+  ctx.fillStyle = 'rgba(8,20,40,0.6)';
+  rr(ctx, 12, 12, 430, 64, 10);
+  ctx.fill();
+  ctx.strokeStyle = 'rgba(255,255,255,0.25)';
+  ctx.lineWidth = 1;
+  ctx.stroke();
+  text(ctx, `Tugas ${game.objective + 1}/8`, 24, 32, 'bold 11px sans-serif', '#ffd32a');
+  text(ctx, objective, 24, 52, 'bold 15px sans-serif', COLORS.white);
+  text(
+    ctx,
+    `Ikan ${game.fish}/${FISH_TARGET}    Kerang ${game.shells}/${SHELL_TARGET}    Skor ${game.score}`,
+    24,
+    68,
+    '13px sans-serif',
+    'rgba(255,255,255,0.9)',
+  );
+
+  // Day clock, next to the task panel.
+  ctx.fillStyle = 'rgba(8,20,40,0.6)';
+  rr(ctx, 454, 12, 92, 30, 8);
+  ctx.fill();
+  ctx.strokeStyle = 'rgba(255,255,255,0.25)';
+  ctx.stroke();
+  text(ctx, clockText, 500, 32, 'bold 14px sans-serif', COLORS.white, 'center');
+
+  // Minimap top-right, weather chip under it.
+  const mw = 200;
+  const mh = 125;
+  const mx = width - mw - 12;
+  drawMinimap(ctx, game, mx, 12, mw, mh, width, height);
+  drawWeatherChip(ctx, game, mx, 12 + mh + 8, mw);
+
+  // Weather-change banner, centred at the top.
+  const notice = game.weather && typeof game.weather.notice === 'string' ? game.weather.notice : '';
+  if (notice) {
+    ctx.font = 'bold 15px sans-serif';
+    const tw = ctx.measureText(notice).width;
+    const bx = (width - tw) / 2 - 16;
+    ctx.fillStyle = 'rgba(8,20,40,0.75)';
+    rr(ctx, bx, height - 52, tw + 32, 34, 9);
+    ctx.fill();
+    ctx.strokeStyle = '#ffd32a';
+    ctx.lineWidth = 1.5;
+    ctx.stroke();
+    text(ctx, notice, width / 2, height - 29, 'bold 15px sans-serif', '#ffd32a', 'center');
+  }
+
+  // Contextual prompt at the bottom centre, when the game offers one.
+  if (prompt) {
+    ctx.font = '14px sans-serif';
+    const pw = ctx.measureText(prompt).width;
+    ctx.fillStyle = 'rgba(8,20,40,0.6)';
+    rr(ctx, (width - pw) / 2 - 12, height - 40, pw + 24, 28, 8);
+    ctx.fill();
+    text(ctx, prompt, width / 2, height - 21, '14px sans-serif', COLORS.white, 'center');
+  }
+}
+
+let titleTick = 0;
+
+export function drawTitle(ctx, game, width, height) {
+  titleTick++;
+  // Sky and sea.
+  const sky = ctx.createLinearGradient(0, 0, 0, height);
+  sky.addColorStop(0, '#7ec8f2');
+  sky.addColorStop(0.55, '#bfe8f7');
+  sky.addColorStop(0.56, '#2f8fc4');
+  sky.addColorStop(1, '#1b6da0');
+  ctx.fillStyle = sky;
+  ctx.fillRect(0, 0, width, height);
+  // Sun.
+  ctx.fillStyle = '#fff3b0';
+  circ(ctx, width - 140, 70, 34);
+  ctx.fill();
+  ctx.fillStyle = 'rgba(255,243,176,0.35)';
+  circ(ctx, width - 140, 70, 52);
+  ctx.fill();
+  // Gentle waves.
+  ctx.strokeStyle = 'rgba(255,255,255,0.35)';
+  ctx.lineWidth = 2;
+  for (let i = 0; i < 4; i++) {
+    const wy = height * 0.62 + i * 26;
+    ctx.beginPath();
+    for (let x = 0; x <= width; x += 16) {
+      const yy = wy + Math.sin(x * 0.02 + titleTick * 0.05 + i) * 4;
+      if (x === 0) ctx.moveTo(x, yy);
+      else ctx.lineTo(x, yy);
+    }
+    ctx.stroke();
+  }
+  // The island: sand ring, grass heart, a lighthouse and a palm.
+  const ix = width / 2;
+  const iy = height * 0.66;
+  ctx.fillStyle = COLORS.sand;
+  ctx.beginPath();
+  ctx.ellipse(ix, iy, 300, 62, 0, 0, TAU);
+  ctx.fill();
+  ctx.fillStyle = COLORS.grass;
+  ctx.beginPath();
+  ctx.ellipse(ix, iy, 258, 46, 0, 0, TAU);
+  ctx.fill();
+  ctx.fillStyle = COLORS.roofRed;
+  ctx.fillRect(ix - 150, iy - 58, 16, 52);
+  ctx.fillStyle = COLORS.white;
+  ctx.fillRect(ix - 150, iy - 44, 16, 12);
+  ctx.fillStyle = COLORS.roofRed;
+  ctx.beginPath();
+  ctx.moveTo(ix - 154, iy - 58);
+  ctx.lineTo(ix - 142, iy - 70);
+  ctx.lineTo(ix - 130, iy - 58);
+  ctx.closePath();
+  ctx.fill();
+  ctx.strokeStyle = '#8a6b46';
+  ctx.lineWidth = 4;
+  ctx.beginPath();
+  ctx.moveTo(ix + 170, iy - 6);
+  ctx.quadraticCurveTo(ix + 178, iy - 30, ix + 190, iy - 38);
+  ctx.stroke();
+  ctx.strokeStyle = '#2f9e5f';
+  ctx.lineWidth = 3;
+  for (let i = 0; i < 4; i++) {
+    const a = -Math.PI / 2 + (i - 1.5) * 0.6;
+    ctx.beginPath();
+    ctx.moveTo(ix + 190, iy - 38);
+    ctx.quadraticCurveTo(ix + 190 + Math.cos(a) * 12, iy - 38 + Math.sin(a) * 6 - 4, ix + 190 + Math.cos(a) * 22, iy - 38 + Math.sin(a) * 12 + 8);
+    ctx.stroke();
+  }
+  // Title and subtitle.
+  ctx.shadowColor = 'rgba(0,0,0,0.35)';
+  ctx.shadowBlur = 8;
+  ctx.shadowOffsetY = 3;
+  text(ctx, 'PULAU NELAYAN', width / 2, 96, 'bold 64px sans-serif', COLORS.white, 'center');
+  ctx.shadowBlur = 0;
+  ctx.shadowOffsetY = 0;
+  text(ctx, 'Perahu, pancing, dan pasar ikan — sebuah pulau terbuka untuk dijelajahi', width / 2, 128, '18px sans-serif', '#eaf6ff', 'center');
+  // How to play.
+  const lines = [
+    'WASD / klik — berjalan dan berlayar',
+    'E — memancing di dekat pelampung',
+    'Antar 3 ikan ke pasar, kumpulkan 5 kerang untuk akhir sejati',
+  ];
+  ctx.fillStyle = 'rgba(8,20,40,0.55)';
+  rr(ctx, width / 2 - 260, 158, 520, 92, 12);
+  ctx.fill();
+  lines.forEach((line, i) => {
+    text(ctx, line, width / 2, 186 + i * 26, '15px sans-serif', COLORS.white, 'center');
+  });
+  // Blinking start prompt.
+  if (Math.floor(titleTick / 30) % 2 === 0) {
+    text(ctx, 'TEKAN ENTER UNTUK MULAI', width / 2, height - 36, 'bold 20px sans-serif', '#ffd32a', 'center');
+  }
+}
+
+let winTick = 0;
+
+export function drawWin(ctx, game, width, height) {
+  winTick++;
+  const trueEnd = game.winKind === 'true';
+  // Warm dusk backdrop.
+  const bg = ctx.createLinearGradient(0, 0, 0, height);
+  bg.addColorStop(0, '#0f2a4a');
+  bg.addColorStop(0.6, '#1b6da0');
+  bg.addColorStop(1, '#f2a65a');
+  ctx.fillStyle = bg;
+  ctx.fillRect(0, 0, width, height);
+  // Confetti dots drifting down.
+  const t = game.elapsed || 0;
+  const cols = ['#ffd32a', '#f78fb3', '#7fc4e8', '#9dffb0', COLORS.white];
+  for (let i = 0; i < 60; i++) {
+    const h1 = hash2(i, 3);
+    const h2 = hash2(i, 7);
+    const cx = h1 * width;
+    const cy = ((h2 * height + t * 24 * (0.5 + h1)) % height);
+    ctx.fillStyle = cols[i % cols.length];
+    ctx.globalAlpha = 0.7;
+    ctx.fillRect(cx, cy, 5, 5);
+  }
+  ctx.globalAlpha = 1;
+  // Headline.
+  const head = trueEnd ? 'AKHIR SEJATI!' : 'TANGKAPAN SELESAI!';
+  const sub = trueEnd
+    ? 'Semua kerang sudah diantar — Pulau Nelayan benar-benar menjadi rumahmu.'
+    : 'Tiga ikan sudah sampai di pasar — tapi lima kerang masih menunggu di pantai.';
+  ctx.shadowColor = 'rgba(0,0,0,0.4)';
+  ctx.shadowBlur = 10;
+  ctx.shadowOffsetY = 4;
+  text(ctx, head, width / 2, 130, 'bold 56px sans-serif', COLORS.white, 'center');
+  ctx.shadowBlur = 0;
+  ctx.shadowOffsetY = 0;
+  text(ctx, sub, width / 2, 168, '17px sans-serif', '#eaf6ff', 'center');
+  // Score card.
+  ctx.fillStyle = 'rgba(8,20,40,0.6)';
+  rr(ctx, width / 2 - 190, 200, 380, 110, 14);
+  ctx.fill();
+  ctx.strokeStyle = 'rgba(255,255,255,0.3)';
+  ctx.lineWidth = 1.5;
+  ctx.stroke();
+  const mins = Math.floor((game.elapsed || 0) / 60);
+  const secs = Math.floor((game.elapsed || 0) % 60);
+  const clock = `${String(mins).padStart(2, '0')}:${String(secs).padStart(2, '0')}`;
+  text(ctx, `Skor akhir: ${game.score}`, width / 2, 238, 'bold 22px sans-serif', '#ffd32a', 'center');
+  text(
+    ctx,
+    `Ikan ${game.fish}/${FISH_TARGET}    Kerang ${game.shells}/${SHELL_TARGET}    Waktu ${clock}`,
+    width / 2,
+    272,
+    '16px sans-serif',
+    COLORS.white,
+    'center',
+  );
+  if (Math.floor(winTick / 30) % 2 === 0) {
+    text(ctx, 'TEKAN R UNTUK MAIN LAGI', width / 2, height - 44, 'bold 20px sans-serif', COLORS.white, 'center');
+  }
 }
